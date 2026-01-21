@@ -17,6 +17,8 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -398,4 +400,286 @@ func TestRun(t *testing.T) {
 		cancel()
 	}()
 	c.Run(ctx, 1)
+}
+
+func TestHandleAnalysisRunDeletionWithJobMetric(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	ar := &v1alpha1.AnalysisRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+			UID:       types.UID("test-uid-123"),
+		},
+		Spec: v1alpha1.AnalysisRunSpec{
+			Metrics: []v1alpha1.Metric{
+				{
+					Name: "job-metric",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{
+												Name:    "test",
+												Image:   "test:latest",
+												Command: []string{"test"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	now := metav1.Now()
+	ar.DeletionTimestamp = &now
+
+	f.analysisRunLister = append(f.analysisRunLister, ar)
+	f.objects = append(f.objects, ar)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+
+	// Set up mock provider to expect GarbageCollect call with limit=0
+	f.provider.On("GarbageCollect", ar, ar.Spec.Metrics[0], 0).Return(nil)
+
+	f.runController(getKey(ar, t), true, false, c, i, k8sI)
+
+	// Verify that GarbageCollect was called with correct parameters
+	f.provider.AssertExpectations(t)
+	// Verify it was called with limit=0 (delete all jobs)
+	f.provider.AssertCalled(t, "GarbageCollect", ar, ar.Spec.Metrics[0], 0)
+}
+
+func TestHandleAnalysisRunDeletionWithMultipleJobMetrics(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	ar := &v1alpha1.AnalysisRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+			UID:       types.UID("test-uid-456"),
+		},
+		Spec: v1alpha1.AnalysisRunSpec{
+			Metrics: []v1alpha1.Metric{
+				{
+					Name: "job-metric-1",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "test", Image: "test:latest", Command: []string{"test"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "job-metric-2",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "test2", Image: "test2:latest", Command: []string{"test2"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	now := metav1.Now()
+	ar.DeletionTimestamp = &now
+
+	f.analysisRunLister = append(f.analysisRunLister, ar)
+	f.objects = append(f.objects, ar)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+
+	// Set up mock provider to expect GarbageCollect calls for both Job metrics
+	f.provider.On("GarbageCollect", ar, ar.Spec.Metrics[0], 0).Return(nil)
+	f.provider.On("GarbageCollect", ar, ar.Spec.Metrics[1], 0).Return(nil)
+
+	f.runController(getKey(ar, t), true, false, c, i, k8sI)
+
+	// Verify that GarbageCollect was called for both metrics with limit=0
+	f.provider.AssertExpectations(t)
+	f.provider.AssertCalled(t, "GarbageCollect", ar, ar.Spec.Metrics[0], 0)
+	f.provider.AssertCalled(t, "GarbageCollect", ar, ar.Spec.Metrics[1], 0)
+}
+
+func TestHandleAnalysisRunDeletionWithMixedMetrics(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	ar := &v1alpha1.AnalysisRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+			UID:       types.UID("test-uid-789"),
+		},
+		Spec: v1alpha1.AnalysisRunSpec{
+			Metrics: []v1alpha1.Metric{
+				{
+					Name: "job-metric",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "test", Image: "test:latest", Command: []string{"test"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					Name: "prometheus-metric",
+					Provider: v1alpha1.MetricProvider{
+						Prometheus: &v1alpha1.PrometheusMetric{
+							Address: "http://prometheus:9090",
+							Query:   "sum(rate(http_requests_total[5m]))",
+						},
+					},
+				},
+			},
+		},
+	}
+	now := metav1.Now()
+	ar.DeletionTimestamp = &now
+
+	f.analysisRunLister = append(f.analysisRunLister, ar)
+	f.objects = append(f.objects, ar)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+
+	// Set up mock provider to expect GarbageCollect call only for job metric
+	// Prometheus metric should be skipped (no Job provider)
+	f.provider.On("GarbageCollect", ar, ar.Spec.Metrics[0], 0).Return(nil)
+
+	f.runController(getKey(ar, t), true, false, c, i, k8sI)
+
+	// Verify that GarbageCollect was called only once (for job metric, not Prometheus)
+	f.provider.AssertExpectations(t)
+	f.provider.AssertNumberOfCalls(t, "GarbageCollect", 1)
+}
+
+func TestHandleAnalysisRunDeletionWithNoJobs(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	ar := &v1alpha1.AnalysisRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+			UID:       types.UID("test-uid-999"),
+		},
+		Spec: v1alpha1.AnalysisRunSpec{
+			Metrics: []v1alpha1.Metric{
+				{
+					Name: "job-metric",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "test", Image: "test:latest", Command: []string{"test"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	now := metav1.Now()
+	ar.DeletionTimestamp = &now
+
+	f.analysisRunLister = append(f.analysisRunLister, ar)
+	f.objects = append(f.objects, ar)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+
+	// Set up mock provider to expect GarbageCollect call even with no jobs
+	f.provider.On("GarbageCollect", ar, ar.Spec.Metrics[0], 0).Return(nil)
+
+	// Should not error even with no jobs to delete
+	f.runController(getKey(ar, t), true, false, c, i, k8sI)
+
+	// Verify that GarbageCollect was called
+	f.provider.AssertExpectations(t)
+}
+
+func TestHandleAnalysisRunDeletionWithProviderError(t *testing.T) {
+	f := newFixture(t)
+	defer f.Close()
+
+	ar := &v1alpha1.AnalysisRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+			UID:       types.UID("test-uid-error"),
+		},
+		Spec: v1alpha1.AnalysisRunSpec{
+			Metrics: []v1alpha1.Metric{
+				{
+					Name: "job-metric",
+					Provider: v1alpha1.MetricProvider{
+						Job: &v1alpha1.JobMetric{
+							Spec: batchv1.JobSpec{
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "test", Image: "test:latest", Command: []string{"test"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	now := metav1.Now()
+	ar.DeletionTimestamp = &now
+
+	f.analysisRunLister = append(f.analysisRunLister, ar)
+	f.objects = append(f.objects, ar)
+
+	c, i, k8sI := f.newController(noResyncPeriodFunc)
+
+	// Simulate provider creation failure - should log warning but not error
+	providerCallCount := 0
+	c.newProvider = func(logCtx log.Entry, namespace string, metric v1alpha1.Metric) (metric.Provider, error) {
+		providerCallCount++
+		return nil, fmt.Errorf("failed to create provider")
+	}
+
+	// Should not return error - best effort cleanup
+	f.runController(getKey(ar, t), true, false, c, i, k8sI)
+
+	// Verify provider was called
+	assert.Equal(t, 1, providerCallCount, "Expected provider creation to be attempted")
 }

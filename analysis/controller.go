@@ -187,12 +187,41 @@ func (c *Controller) syncHandler(ctx context.Context, key string) error {
 	}()
 
 	if run.DeletionTimestamp != nil {
-		logutil.WithAnalysisRun(run).Info("No reconciliation as analysis marked for deletion")
-		return nil
+		return c.handleAnalysisRunDeletion(run)
 	}
 
 	newRun := c.reconcileAnalysisRun(run)
 	return c.persistAnalysisRunStatus(run, newRun.Status)
+}
+
+func (c *Controller) handleAnalysisRunDeletion(run *v1alpha1.AnalysisRun) error {
+	logCtx := logutil.WithAnalysisRun(run)
+	logCtx.Info("AnalysisRun marked for deletion, cleaning up Jobs")
+
+	// For each metric in the run, call GarbageCollect with limit=0 to delete all Jobs
+	for _, metric := range run.Spec.Metrics {
+		// Only process Job metrics
+		if metric.Provider.Job == nil {
+			continue
+		}
+
+		// Create provider to access GarbageCollect
+		provider, err := c.newProvider(*logCtx, run.Namespace, metric)
+		if err != nil {
+			logCtx.Warnf("Failed to create provider for metric %s: %v", metric.Name, err)
+			continue // Skip on error, don't block deletion
+		}
+
+		// Call GarbageCollect with limit=0 to delete ALL Jobs for this metric
+		err = provider.GarbageCollect(run, metric, 0)
+		if err != nil {
+			logCtx.Warnf("Failed to garbage collect Jobs for metric %s: %v", metric.Name, err)
+			// Don't return error - best effort cleanup
+		}
+	}
+
+	logCtx.Info("Job cleanup completed, allowing AnalysisRun deletion")
+	return nil
 }
 
 func (c *Controller) jobParentReference(obj any) (*v1.OwnerReference, string) {
